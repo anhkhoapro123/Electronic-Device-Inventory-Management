@@ -1,181 +1,258 @@
-// controllers/deviceController.js
 const Device = require('../models/Device');
-const Assignment = require('../models/Assignment'); // Để check assignment khi delete
+const Assignment = require('../models/Assignment');
+const bwipjs = require('bwip-js');
+const fs = require('fs');
+const csv = require('csv-parser');
+const { Parser } = require('json2csv');
 
-// Add Device (UC-05)
+/* =========================
+   HELPER: Generate Barcode
+========================= */
+const generateBarcode = async (text) => {
+  const png = await bwipjs.toBuffer({
+    bcid: 'code128',
+    text,
+    scale: 3,
+    height: 10,
+    includetext: true,
+    textxalign: 'center'
+  });
+  return png.toString('base64');
+};
+
+/* =========================
+   ADD DEVICE
+========================= */
 exports.addDevice = async (req, res) => {
   try {
-    const {
-      assetTag, serialNumber, name, categoryId, manufacturer, model,
-      specifications, purchaseDate, purchasePrice, currentValue,
-      salvageValue, locationId, status, condition, barcode, imageUrl
-    } = req.body;
+    const data = req.body;
 
-    // Check if serialNumber is unique (BR-004)
-    const existingDevice = await Device.findOne({ serialNumber });
-    if (existingDevice) {
+    if (await Device.findOne({ serialNumber: data.serialNumber })) {
       return res.status(400).json({ message: 'Serial number must be unique' });
     }
 
-    // Validate purchaseDate not in future (BR-006)
-    if (purchaseDate && new Date(purchaseDate) > new Date()) {
+    if (data.purchaseDate && new Date(data.purchaseDate) > new Date()) {
       return res.status(400).json({ message: 'Purchase date cannot be in the future' });
     }
 
-    const device = new Device({
-      assetTag, serialNumber, name, categoryId, manufacturer, model,
-      specifications, purchaseDate, purchasePrice, currentValue,
-      salvageValue, locationId, status, condition, barcode, imageUrl
-    });
+    if (data.assetTag) {
+      data.barcode = await generateBarcode(data.assetTag);
+    }
 
-    await device.save();
+    const device = await Device.create(data);
     res.status(201).json(device);
-  } catch (error) {
-    res.status(400).json({ message: error.message });
+
+  } catch (err) {
+    res.status(400).json({ message: err.message });
   }
 };
 
-// Update Device (UC-06)
+/* =========================
+   UPDATE DEVICE
+========================= */
 exports.updateDevice = async (req, res) => {
   try {
     const deviceId = req.params.id;
     const updates = req.body;
 
-    // Check if serialNumber is being updated and remains unique
     if (updates.serialNumber) {
-      const existingDevice = await Device.findOne({ serialNumber: updates.serialNumber });
-      if (existingDevice && existingDevice._id.toString() !== deviceId) {
+      const existed = await Device.findOne({ serialNumber: updates.serialNumber });
+      if (existed && existed._id.toString() !== deviceId) {
         return res.status(400).json({ message: 'Serial number must be unique' });
       }
     }
 
-    // Validate purchaseDate if updated
-    if (updates.purchaseDate && new Date(updates.purchaseDate) > new Date()) {
-      return res.status(400).json({ message: 'Purchase date cannot be in the future' });
-    }
+    const device = await Device.findByIdAndUpdate(
+      deviceId,
+      updates,
+      { new: true, runValidators: true }
+    );
 
-    const device = await Device.findByIdAndUpdate(deviceId, updates, { new: true, runValidators: true });
-    if (!device) {
-      return res.status(404).json({ message: 'Device not found' });
-    }
+    if (!device) return res.status(404).json({ message: 'Device not found' });
 
     res.json(device);
-  } catch (error) {
-    res.status(400).json({ message: error.message });
+
+  } catch (err) {
+    res.status(400).json({ message: err.message });
   }
 };
 
-// Delete Device (UC-07)
+/* =========================
+   SOFT DELETE DEVICE
+========================= */
 exports.deleteDevice = async (req, res) => {
   try {
-    const deviceId = req.params.id;
+    const device = await Device.findByIdAndUpdate(
+      req.params.id,
+      { isDeleted: true },
+      { new: true }
+    );
 
-    // Check if device is assigned (BR-011)
-    const activeAssignment = await Assignment.findOne({ deviceId, status: { $in: ['pending', 'acknowledged', 'active'] } });
-    if (activeAssignment) {
-      return res.status(400).json({ message: 'Cannot delete assigned device' });
-    }
+    if (!device) return res.status(404).json({ message: 'Device not found' });
 
-    const device = await Device.findByIdAndDelete(deviceId);
-    if (!device) {
-      return res.status(404).json({ message: 'Device not found' });
-    }
+    res.json({ message: 'Device soft deleted successfully' });
 
-    res.json({ message: 'Device deleted successfully' });
-  } catch (error) {
-    res.status(500).json({ message: error.message });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
   }
 };
 
-// View Device Details (UC-08)
+/* =========================
+   DEVICE DETAILS (POPULATE)
+========================= */
 exports.getDeviceDetails = async (req, res) => {
   try {
-    const device = await Device.findById(req.params.id)
-      .populate('categoryId', 'name code description')
-      .populate('locationId', 'name code type address');
-    if (!device) {
-      return res.status(404).json({ message: 'Device not found' });
-    }
+    const device = await Device.findOne({
+      _id: req.params.id,
+      isDeleted: false
+    })
+      .populate('category', 'name')
+      .populate('location', 'name')
+      .populate('assignedTo', 'name email');
+
+    if (!device) return res.status(404).json({ message: 'Device not found' });
+
     res.json(device);
-  } catch (error) {
-    res.status(500).json({ message: error.message });
+
+  } catch (err) {
+    res.status(500).json({ message: err.message });
   }
 };
 
-// Search Devices (UC-09) - Simple search by keyword
-exports.searchDevices = async (req, res) => {
+/* =========================
+   SEARCH + FILTER + PAGINATION
+========================= */
+exports.getDevices = async (req, res) => {
   try {
-    const { keyword } = req.query;
-    const devices = await Device.find({
-      $or: [
+    const {
+      keyword,
+      status,
+      categoryId,
+      locationId,
+      page = 1,
+      limit = 10
+    } = req.query;
+
+    const filter = { isDeleted: false };
+
+    if (keyword) {
+      filter.$or = [
         { name: { $regex: keyword, $options: 'i' } },
-        { serialNumber: { $regex: keyword, $options: 'i' } },
-        { model: { $regex: keyword, $options: 'i' } },
-        { manufacturer: { $regex: keyword, $options: 'i' } }
-      ]
-    }).populate('categoryId', 'name').populate('locationId', 'name');
-    res.json(devices);
-  } catch (error) {
-    res.status(500).json({ message: error.message });
-  }
-};
+        { serialNumber: { $regex: keyword, $options: 'i' } }
+      ];
+    }
 
-// Filter Devices (UC-10) - Example: by status, category, location
-exports.filterDevices = async (req, res) => {
-  try {
-    const { status, categoryId, locationId } = req.query;
-    const filter = {};
     if (status) filter.status = status;
-    if (categoryId) filter.categoryId = categoryId;
-    if (locationId) filter.locationId = locationId;
+    if (categoryId) filter.category = categoryId;
+    if (locationId) filter.location = locationId;
 
-    const devices = await Device.find(filter)
-      .populate('categoryId', 'name')
-      .populate('locationId', 'name');
-    res.json(devices);
-  } catch (error) {
-    res.status(500).json({ message: error.message });
+    const skip = (page - 1) * limit;
+
+    const [data, total] = await Promise.all([
+      Device.find(filter)
+        .populate('category', 'name')
+        .populate('location', 'name')
+        .skip(skip)
+        .limit(Number(limit))
+        .sort({ createdAt: -1 }),
+      Device.countDocuments(filter)
+    ]);
+
+    res.json({
+      data,
+      total,
+      page: Number(page),
+      totalPages: Math.ceil(total / limit)
+    });
+
+  } catch (err) {
+    res.status(500).json({ message: err.message });
   }
 };
 
-// Dispose Device (UC-50) - Similar to retire
+/* =========================
+   DISPOSE DEVICE
+========================= */
 exports.disposeDevice = async (req, res) => {
   try {
-    const deviceId = req.params.id;
-    const device = await Device.findById(deviceId);
-    if (!device) {
-      return res.status(404).json({ message: 'Device not found' });
-    }
+    const device = await Device.findByIdAndUpdate(
+      req.params.id,
+      { status: 'disposed' },
+      { new: true }
+    );
 
-    // Check if assigned
-    const activeAssignment = await Assignment.findOne({ deviceId, status: { $in: ['pending', 'acknowledged', 'active'] } });
-    if (activeAssignment) {
-      return res.status(400).json({ message: 'Cannot dispose assigned device' });
-    }
+    if (!device) return res.status(404).json({ message: 'Device not found' });
 
-    device.status = 'retired';
-    await device.save();
     res.json({ message: 'Device disposed successfully', device });
-  } catch (error) {
-    res.status(500).json({ message: error.message });
+
+  } catch (err) {
+    res.status(500).json({ message: err.message });
   }
 };
 
-// Additional: Get All Devices (for listing)
-exports.getAllDevices = async (req, res) => {
+/* =========================
+   UPLOAD DEVICE IMAGE
+========================= */
+exports.uploadDeviceImage = async (req, res) => {
   try {
-    let query = {};
-    if (req.user.role === 'staff') {
-      const assignments = await Assignment.find({ 'assignedTo.userId': req.user.id, status: { $in: ['pending', 'acknowledged', 'active'] } });
-      const assignedDeviceIds = assignments.map(a => a.deviceId);
-      query._id = { $in: assignedDeviceIds };
-    }
-    const devices = await Device.find(query)
-      .populate('categoryId', 'name')
-      .populate('locationId', 'name')
-      .sort({ createdAt: -1 });
-    res.json(devices);
-  } catch (error) {
-    res.status(500).json({ message: error.message });
+    const device = await Device.findById(req.params.id);
+    if (!device) return res.status(404).json({ message: 'Device not found' });
+
+    device.image = `/uploads/${req.file.filename}`;
+    await device.save();
+
+    res.json({ message: 'Upload image success', image: device.image });
+
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+};
+
+/* =========================
+   EXPORT CSV
+========================= */
+exports.exportCSV = async (req, res) => {
+  try {
+    const devices = await Device.find({ isDeleted: false })
+      .populate('category', 'name')
+      .populate('location', 'name');
+
+    const data = devices.map(d => ({
+      name: d.name,
+      serialNumber: d.serialNumber,
+      category: d.category?.name,
+      location: d.location?.name,
+      status: d.status
+    }));
+
+    const parser = new Parser();
+    const csvData = parser.parse(data);
+
+    res.header('Content-Type', 'text/csv');
+    res.attachment('devices.csv');
+    res.send(csvData);
+
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+};
+
+/* =========================
+   IMPORT CSV
+========================= */
+exports.importCSV = async (req, res) => {
+  try {
+    const devices = [];
+
+    fs.createReadStream(req.file.path)
+      .pipe(csv())
+      .on('data', (row) => devices.push(row))
+      .on('end', async () => {
+        await Device.insertMany(devices);
+        res.json({ message: 'Import success', count: devices.length });
+      });
+
+  } catch (err) {
+    res.status(500).json({ message: err.message });
   }
 };

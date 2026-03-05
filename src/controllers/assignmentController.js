@@ -1,106 +1,96 @@
 const Assignment = require('../models/Assignment');
 const Device = require('../models/Device');
 
-exports.assignDevice = async (req, res) => {
+/* =========================
+   CREATE ASSIGNMENT
+========================= */
+exports.createAssignment = async (req, res) => {
   try {
-    const { deviceId, userId, departmentId, assignedBy, notes } = req.body;
+    const { deviceId, assignedTo, note } = req.body;
 
-    // Check if device exists and is available
     const device = await Device.findById(deviceId);
-    if (!device) {
-      return res.status(404).json({ message: 'Device not found' });
+    if (!device || device.status !== 'available') {
+      return res.status(400).json({ message: 'Device not available' });
     }
 
-    if (device.status === 'assigned') {
-      return res.status(400).json({ message: 'Device is already assigned' });
-    }
-
-    // Create assignment
-    const assignment = new Assignment({
-      deviceId,
-      assignedTo: { userId, departmentId },
-      assignedBy,
-      notes
+    const assignment = await Assignment.create({
+      device: deviceId,
+      assignedTo,
+      assignedBy: req.user._id,
+      note
     });
 
-    await assignment.save();
-
-    // Update device status
     device.status = 'assigned';
+    device.assignedTo = assignedTo;
     await device.save();
 
     res.status(201).json(assignment);
-  } catch (error) {
-    res.status(400).json({ message: error.message });
+
+  } catch (err) {
+    res.status(500).json({ message: err.message });
   }
 };
 
-exports.unassignDevice = async (req, res) => {
+/* =========================
+   RETURN DEVICE
+========================= */
+exports.returnDevice = async (req, res) => {
   try {
     const assignment = await Assignment.findById(req.params.id);
-    if (!assignment) {
-      return res.status(404).json({ message: 'Assignment not found' });
+    if (!assignment || assignment.status !== 'active') {
+      return res.status(400).json({ message: 'Invalid assignment' });
     }
 
     assignment.status = 'returned';
     assignment.returnDate = new Date();
     await assignment.save();
 
-    // Update device status
-    await Device.findByIdAndUpdate(assignment.deviceId, {
-      status: 'available'
-    });
+    const device = await Device.findById(assignment.device);
+    device.status = 'available';
+    device.assignedTo = null;
+    await device.save();
 
-    res.json({ message: 'Device unassigned successfully', assignment });
-  } catch (error) {
-    res.status(500).json({ message: error.message });
+    res.json({ message: 'Device returned successfully' });
+
+  } catch (err) {
+    res.status(500).json({ message: err.message });
   }
 };
 
-exports.acknowledgeAssignment = async (req, res) => {
+/* =========================
+   APPROVE ASSIGNMENT
+========================= */
+exports.approveAssignment = async (req, res) => {
   try {
     const assignment = await Assignment.findById(req.params.id);
     if (!assignment) {
       return res.status(404).json({ message: 'Assignment not found' });
     }
 
-    assignment.status = 'acknowledged';
-    assignment.acknowledgedAt = new Date();
+    assignment.status = 'active';
     await assignment.save();
 
-    res.json({ message: 'Assignment acknowledged', assignment });
-  } catch (error) {
-    res.status(500).json({ message: error.message });
+    res.json({ message: 'Assignment approved' });
+
+  } catch (err) {
+    res.status(500).json({ message: err.message });
   }
 };
 
-exports.getAssignmentHistory = async (req, res) => {
+/* =========================
+   GET ALL ASSIGNMENTS
+========================= */
+exports.getAssignments = async (req, res) => {
   try {
-    const { deviceId } = req.params;
-    const history = await Assignment.find({ deviceId })
-      .populate('assignedTo.userId', 'firstName lastName email')
-      .populate('assignedTo.departmentId', 'name code')
-      .populate('assignedBy', 'firstName lastName')
+    const assignments = await Assignment.find()
+      .populate('device')
+      .populate('assignedTo', 'name email')
+      .populate('assignedBy', 'name email')
       .sort({ createdAt: -1 });
 
-    res.json(history);
-  } catch (error) {
-    res.status(500).json({ message: error.message });
-  }
-};
-
-exports.getUserAssignments = async (req, res) => {
-  try {
-    const { userId } = req.params;
-    const assignments = await Assignment.find({
-      'assignedTo.userId': userId,
-      status: { $in: ['pending', 'acknowledged', 'active'] }
-    })
-    .populate('deviceId')
-    .sort({ createdAt: -1 });
-
     res.json(assignments);
-  } catch (error) {
-    res.status(500).json({ message: error.message });
+
+  } catch (err) {
+    res.status(500).json({ message: err.message });
   }
 };
